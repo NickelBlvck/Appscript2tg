@@ -275,7 +275,15 @@ function respond_(envelope) {
 
 /** Appends one row per call when LOG_SHEET_ID is set. Never breaks the relay. */
 function logCall_(verb, method, alias, envelope, rawBody) {
-  var sheetId = getProp_('LOG_SHEET_ID', '');
+  var sheetId = '';
+  try {
+    var rawMap = getProp_('LOG_SHEETS', '');
+    if (rawMap && alias) {
+      var map = JSON.parse(rawMap);
+      if (map && map[alias]) sheetId = String(map[alias]);
+    }
+  } catch (err2) { }
+  if (!sheetId) sheetId = getProp_('LOG_SHEET_ID', '');
   if (!sheetId) {
     return;
   }
