@@ -265,3 +265,120 @@ test('constant-time comparison is correct on edge cases', () => {
   assert.equal(eq('длинный-секрет', 'длинный-секрет'), true);
   assert.equal(eq('длинный-секрет', 'длинный-секрет '), false);
 });
+
+/** A JSON body that describes one upload instead of carrying raw multipart bytes. */
+function upload(extra = {}, file = {}) {
+  return {
+    chat_id: -1002990025850,
+    caption: 'Сделка · пруф предоплаты',
+    parse_mode: 'HTML',
+    ...extra,
+    __file: { field: 'document', name: 'receipt.jpg', mime: 'image/jpeg', base64: Buffer.from('JPEGDATA').toString('base64'), ...file }
+  };
+}
+
+test('a base64 file in a JSON body goes upstream as a real multipart upload', () => {
+  const relay = loadRelay({ props: baseProps() });
+  const { envelope } = relay.call('POST', event({ k: SECRET, m: 'sendDocument' },
+    json(upload({ reply_parameters: '{"message_id":16913}' }))));
+
+  assert.equal(relay.calls.length, 1);
+  const [call] = relay.calls;
+  assert.equal(call.url, `https://api.telegram.org/bot${TOKEN}/sendDocument`);
+  assert.equal(call.opts.method, 'POST');
+  assert.equal(call.opts.contentType, undefined, 'UrlFetchApp must build the multipart boundary itself');
+  assert.equal(call.opts.payload.chat_id, -1002990025850);
+  assert.equal(call.opts.payload.caption, 'Сделка · пруф предоплаты');
+  assert.equal(call.opts.payload.parse_mode, 'HTML');
+  assert.equal(call.opts.payload.reply_parameters, '{"message_id":16913}');
+  assert.equal(call.opts.payload.__file, undefined, 'the relay-only key must not leak to Telegram');
+
+  const blob = call.opts.payload.document;
+  assert.equal(blob.getName(), 'receipt.jpg');
+  assert.equal(blob.getContentType(), 'image/jpeg');
+  assert.equal(Buffer.from(blob.getBytes()).toString(), 'JPEGDATA');
+
+  assert.equal(envelope.ok, true);
+  assert.equal(envelope.status, 200);
+});
+
+test('the file may target any Bot API field and names a nameless file', () => {
+  const relay = loadRelay({ props: baseProps() });
+  relay.call('POST', event({ k: SECRET, m: 'sendPhoto' }, json(upload({}, { field: 'photo', name: '', mime: '' }))));
+
+  const blob = relay.calls[0].opts.payload.photo;
+  assert.equal(blob.getName(), 'file');
+  assert.equal(blob.getContentType(), 'application/octet-stream');
+});
+
+test('quotes and line breaks never reach the file name', () => {
+  const relay = loadRelay({ props: baseProps() });
+  relay.call('POST', event({ k: SECRET, m: 'sendDocument' }, json(upload({}, { name: 'a"b\r\nc.jpg' }))));
+
+  assert.equal(relay.calls[0].opts.payload.document.getName(), 'a_b__c.jpg');
+});
+
+test('a malformed file description is refused before Telegram is called', () => {
+  const cases = [
+    ['a field that is not a plain name', upload({}, { field: 'document x' })],
+    ['an empty base64', upload({}, { base64: '' })],
+    ['base64 that is not base64', upload({}, { base64: '%%%not base64%%%' })],
+    ['a file that is not an object', { chat_id: 1, __file: 'receipt.jpg' }]
+  ];
+  for (const [name, body] of cases) {
+    const relay = loadRelay({ props: baseProps() });
+    const { envelope } = relay.call('POST', event({ k: SECRET, m: 'sendDocument' }, json(body)));
+
+    assert.equal(envelope.error, 'invalid_file', name);
+    assert.equal(envelope.status, 0, name);
+    assert.equal(relay.calls.length, 0, name);
+  }
+});
+
+test('an oversized file is refused without calling Telegram', () => {
+  const relay = loadRelay({ props: baseProps() });
+  const oversized = upload({}, { base64: 'A'.repeat(37 * 1024 * 1024) });
+  const { envelope } = relay.call('POST', event({ k: SECRET, m: 'sendDocument' }, json(oversized)));
+
+  assert.equal(envelope.error, 'file_too_large');
+  assert.equal(relay.calls.length, 0);
+});
+
+test('an upload is never retried by the relay: Telegram has no idempotency key', () => {
+  const relay = loadRelay({ props: baseProps(), fetch: () => makeResponse(502, 'bad gateway') });
+  const { envelope } = relay.call('POST', event({ k: SECRET, m: 'sendDocument' }, json(upload())));
+
+  assert.equal(relay.calls.length, 1);
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.status, 502);
+});
+
+test('a lost connection to Telegram during an upload is fetch_failed, not a second attempt', () => {
+  const relay = loadRelay({ props: baseProps(), fetch: () => { throw new Error('timeout'); } });
+  const { envelope } = relay.call('POST', event({ k: SECRET, m: 'sendDocument' }, json(upload())));
+
+  assert.equal(relay.calls.length, 1);
+  assert.equal(envelope.error, 'fetch_failed');
+});
+
+test('a Telegram rejection of an upload is passed through with its status', () => {
+  const relay = loadRelay({
+    props: baseProps(),
+    fetch: () => makeResponse(429, { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 17 } })
+  });
+  const { envelope } = relay.call('POST', event({ k: SECRET, m: 'sendDocument' }, json(upload())));
+
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.status, 429);
+  assert.equal(envelope.data.parameters.retry_after, 17);
+  assert.equal(relay.calls[0].opts.payload.document.getName(), 'receipt.jpg', 'the file reached Telegram with the request');
+});
+
+test('a JSON body without __file still goes upstream verbatim', () => {
+  const relay = loadRelay({ props: baseProps() });
+  const payload = { chat_id: 203925128, text: '{"file":"not an upload"}' };
+  relay.call('POST', event({ k: SECRET, m: 'sendMessage' }, json(payload)));
+
+  assert.equal(relay.calls[0].opts.contentType, 'application/json');
+  assert.deepEqual(JSON.parse(relay.calls[0].opts.payload), payload);
+});

@@ -81,7 +81,22 @@ export function loadRelay(options = {}) {
         };
       }
     },
-    Utilities: { sleep: () => {} },
+    Utilities: {
+      sleep: () => {},
+      // Byte arrays of Apps Script are signed; Blobs carry bytes, type and name.
+      base64Decode: (encoded) => {
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error('Invalid base64');
+        return Array.from(Buffer.from(encoded, 'base64'), (byte) => (byte > 127 ? byte - 256 : byte));
+      },
+      newBlob: (bytes, contentType, name) => {
+        const data = Uint8Array.from(bytes, (byte) => byte & 255);
+        return {
+          getBytes: () => data,
+          getContentType: () => contentType || 'application/octet-stream',
+          getName: () => name || ''
+        };
+      }
+    },
     Logger: { log: (message) => logs.push(String(message)) }
   };
 

@@ -9,6 +9,12 @@
  *        body: {"chat_id": 123, "text": "hi"}      (JSON, form-urlencoded or multipart)
  *        -> https://api.telegram.org/bot<token>/sendMessage
  *
+ *   POST /exec?k=<RELAY_SECRET>&m=sendDocument
+ *        body: {"chat_id": 123, "caption": "receipt",
+ *               "__file": {"field":"document","name":"r.jpg","mime":"image/jpeg","base64":"..."}}
+ *        -> the relay builds the multipart form itself and uploads the file.
+ *        Such a request is never retried here: Telegram has no idempotency key.
+ *
  *   GET  /exec?k=<RELAY_SECRET>&m=getMe
  *   GET  /exec?k=<RELAY_SECRET>&m=__health         (relay itself, no call to Telegram)
  *
@@ -96,9 +102,23 @@ function handleRequest_(e, verb) {
 
   var request = buildRequest_(method, resolved.token, e, verb);
 
+  // A JSON body with "__file" describes an upload: the relay builds the multipart
+  // form itself, because raw multipart bytes cannot survive doPost as a string.
+  var upload = parseUpload_(e);
+  if (upload.error) {
+    logCall_(verb, method, resolved.alias, upload, '');
+    return respond_(upload);
+  }
+  if (upload.payload) {
+    request.payload = upload.payload;
+    request.contentType = undefined;
+  }
+
   var response = null;
   var lastError = null;
-  var maxAttempts = getProp_('RETRIES', '1') === '0' ? 1 : 2;
+  // An upload is never repeated here: Telegram has no idempotency key, so the
+  // client alone decides whether a lost reply may be sent again.
+  var maxAttempts = upload.payload ? 1 : (getProp_('RETRIES', '1') === '0' ? 1 : 2);
   for (var attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       response = UrlFetchApp.fetch(request.url, {
@@ -175,6 +195,56 @@ function buildRequest_(method, token, e, verb) {
   }
 
   return { url: url, method: verb, contentType: contentType, payload: payload };
+}
+
+var FILE_MAX_BASE64_CHARS = 36 * 1024 * 1024; // about 26 MB of file, under the 50 MB POST limit
+
+/**
+ * A JSON body with "__file": {"field","name","mime","base64"} carries one file.
+ * Returns {} for ordinary requests, a failure envelope for a bad description,
+ * or {payload} with the Blob in place, for UrlFetchApp to send as multipart.
+ */
+function parseUpload_(e) {
+  if (!e || !e.postData || !e.postData.contents) return {};
+  if (String(e.postData.type || '').indexOf('application/json') !== 0) return {};
+  var body;
+  try { body = JSON.parse(e.postData.contents); } catch (err) { return {}; }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
+  if (!Object.prototype.hasOwnProperty.call(body, '__file')) return {};
+  var started = Date.now();
+  var spec = body.__file;
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    return failure_('invalid_file', '"__file" must be an object with field, name, mime and base64', started);
+  }
+  var field = String(spec.field || '');
+  var encoded = String(spec.base64 || '');
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/.test(field)) {
+    return failure_('invalid_file', '"__file.field" must be a Bot API file field name', started);
+  }
+  if (!encoded) {
+    return failure_('invalid_file', '"__file.base64" is required', started);
+  }
+  if (encoded.length > FILE_MAX_BASE64_CHARS) {
+    return failure_('file_too_large', '"__file.base64" exceeds ' + FILE_MAX_BASE64_CHARS + ' characters', started);
+  }
+  var blob;
+  try {
+    blob = Utilities.newBlob(Utilities.base64Decode(encoded), String(spec.mime || 'application/octet-stream'), fileName_(spec.name));
+  } catch (err) {
+    return failure_('invalid_file', '"__file.base64" is not valid base64', started);
+  }
+  var payload = {};
+  for (var key in body) {
+    if (key !== '__file' && Object.prototype.hasOwnProperty.call(body, key)) payload[key] = body[key];
+  }
+  payload[field] = blob;
+  return { payload: payload };
+}
+
+/** The Blob name goes into the multipart header: no quotes or line breaks in it. */
+function fileName_(name) {
+  var safe = String(name || '').replace(/["\r\n]/g, '_').slice(0, 200);
+  return safe || 'file';
 }
 
 /** Serialises query parameters except the relay's own ones. */
@@ -316,6 +386,7 @@ var RelayTestHooks = {
   buildRequest: buildRequest_,
   toQuery: toQuery_,
   resolveToken: resolveToken_,
+  parseUpload: parseUpload_,
   getAllowedMethods: getAllowedMethods_,
   equalsConstantTime: equalsConstantTime_,
   failure: failure_

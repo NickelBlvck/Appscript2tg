@@ -17,9 +17,10 @@ Script и работающий транзитным прокси для Bot API.
 
 Всё, что делает релей с запросом: проверяет секрет, подставляет токен, отправляет
 тело в `https://api.telegram.org/bot<token>/<method>` и отдаёт ответ назад в
-JSON-конверте. Путь и тело уходят дословно, вместе с Content-Type — поэтому JSON,
-`application/x-www-form-urlencoded` и multipart с файлами работают без
-специальных случаев.
+JSON-конверте. Путь и тело уходят дословно, вместе с Content-Type — поэтому JSON и
+`application/x-www-form-urlencoded` работают без специальных случаев. Файлы —
+исключение: бинарный multipart не переживает `doPost` строкой, поэтому файл
+описывают в JSON и релей сам собирает multipart (см. «Файлы»).
 
 ## Зачем это
 
@@ -49,9 +50,9 @@ HTTP-статуса (всегда 200, успех — в поле `ok`) и об�
 
 ## Что уже проверено
 
-`npm test` — 22 теста на Node, гоняют `src/Code.gs` в песочнице с заглушками
-`UrlFetchApp` / `ContentService` / `PropertiesService` / `SpreadsheetApp`.
-Логика проверена локально, до всякого деплоя.
+`npm test` — 31 тест на Node, гоняют `src/Code.gs` в песочнице с заглушками
+`UrlFetchApp` / `ContentService` / `PropertiesService` / `SpreadsheetApp` /
+`Utilities`. Логика проверена локально, до всякого деплоя.
 
 ## Быстрый старт
 
@@ -142,6 +143,25 @@ GET <exec_url>?k=<SECRET>&m=__health
 Отвечает без обращения к Telegram: жив ли релей, какие алиасы ботов настроены.
 Позволяет отличить «релей лежит» от «релей жив, но Telegram недоступен».
 
+### Файлы
+
+```
+POST <exec_url>?k=<SECRET>&m=sendDocument
+Content-Type: application/json
+{"chat_id": 203925128, "caption": "чек",
+ "__file": {"field": "document", "name": "receipt.jpg",
+            "mime": "image/jpeg", "base64": "<содержимое файла>"}}
+```
+
+Релей декодирует `base64`, собирает настоящий `multipart/form-data` с именем и
+типом файла и загружает его в Telegram. `field` — поле Bot API, в которое идёт
+файл (`document`, `photo`, `audio`…); остальные ключи уходят в запрос как есть.
+Предел — 36 МБ Base64 (около 26 МБ файла): web app Google принимает до 50 МБ.
+
+Такой запрос релей **никогда не повторяет сам**: у Telegram нет ключа
+идемпотентности, и второй загрузкой легко сделать дубль. Ответ не пришёл —
+решение о повторе принимает клиент.
+
 ## Клиент
 
 curl (`-L` обязателен, см. «Грабли»):
@@ -195,8 +215,10 @@ RELAY_URL=".../exec" RELAY_SECRET="..." node scripts/probe.mjs --health
   должен быть отдельным от токена бота и меняться независимо.
 - **Холодный старт 1–5 с**, `ms` в ответе показывает уже только время апстрима.
 - **20 000 `UrlFetch`/день** (100 000 на Workspace) и **6 минут на исполнение**.
-- **Файлы не гонять через релей.** Для документов сначала `getFile`/`file_id`,
-  потом `sendDocument` с `file_id` — иначе упрётесь в лимиты размера и времени.
+- **Файлы — только через `__file`.** Сырой `multipart/form-data` с бинарным телом
+  в `doPost` приходит строкой и бьётся. Для документов до ~26 МБ используйте JSON с
+  `__file`; для больших сначала загрузите файл (`getFile` / `file_id`), потом
+  отправляйте по `file_id`.
 - **Google-домены троттлятся из РФ.** Если дев-сервер не достаёт Telegram,
   проверьте сначала `m=__health` — возможно, он и до Google не достаёт.
 
@@ -206,7 +228,7 @@ RELAY_URL=".../exec" RELAY_SECRET="..." node scripts/probe.mjs --health
 src/Code.gs            вся логика релея (doPost/doGet)
 src/appsscript.json    манифест: V8, web app ANYONE_ANONYMOUS
 test/harness.mjs       песочница с заглушками GAS-глобалок
-test/relay.test.mjs    22 теста, node --test
+test/relay.test.mjs    31 тест, node --test
 scripts/probe.mjs      живая проверка задеплоенного релея
 ```
 
