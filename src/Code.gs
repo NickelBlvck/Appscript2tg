@@ -181,7 +181,24 @@ function handleRequest_(e, verb) {
  */
 function buildRequest_(method, token, e, verb) {
   var url = 'https://api.telegram.org/bot' + token + '/' + method;
-  var extra = toQuery_((e && e.parameter) || {}, ReservedParams_);
+  var params = (e && e.parameter) || {};
+  // Apps Script merges the fields of an application/x-www-form-urlencoded body into e.parameter.
+  // They belong to the payload only: appending them to the query string as well made the upstream
+  // URL explode (big sendRichMessage payloads hit "Превышен лимит: Длина URL в URLFetch").
+  var extra = '';
+  if (verb === 'POST' && e && e.postData && e.postData.contents
+      && String(e.postData.type || '').indexOf('application/x-www-form-urlencoded') === 0) {
+    var bodyKeys = bodyKeys_(String(e.postData.contents));
+    var queryOnly = {};
+    for (var qk in params) {
+      if (Object.prototype.hasOwnProperty.call(params, qk) && !bodyKeys[qk]) {
+        queryOnly[qk] = params[qk];
+      }
+    }
+    extra = toQuery_(queryOnly, ReservedParams_);
+  } else {
+    extra = toQuery_(params, ReservedParams_);
+  }
   if (extra) {
     url += '?' + extra;
   }
@@ -245,6 +262,26 @@ function parseUpload_(e) {
 function fileName_(name) {
   var safe = String(name || '').replace(/["\r\n]/g, '_').slice(0, 200);
   return safe || 'file';
+}
+
+/** Keys of an urlencoded body string ("a=1&b=2" -> {a:true, b:true}). */
+function bodyKeys_(raw) {
+  var out = {};
+  var pairs = String(raw).split('&');
+  for (var i = 0; i < pairs.length; i++) {
+    if (!pairs[i]) {
+      continue;
+    }
+    var idx = pairs[i].indexOf('=');
+    var key = idx === -1 ? pairs[i] : pairs[i].slice(0, idx);
+    try {
+      key = decodeURIComponent(key.replace(/\+/g, ' '));
+    } catch (err) { }
+    if (key) {
+      out[key] = true;
+    }
+  }
+  return out;
 }
 
 /** Serialises query parameters except the relay's own ones. */

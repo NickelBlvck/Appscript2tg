@@ -71,6 +71,21 @@ test('form-urlencoded body keeps its content type and bytes', () => {
   assert.equal(relay.calls[0].opts.payload, body);
 });
 
+test('form-urlencoded fields never leak into the upstream query', () => {
+  const relay = loadRelay({ props: baseProps() });
+  const md = 'x'.repeat(4000);
+  const body = `chat_id=0&rich_message=${encodeURIComponent(JSON.stringify({ markdown: md }))}`;
+  // Apps Script puts body fields into e.parameter as well: simulate that, plus a real query param
+  const { envelope } = relay.call(
+    'POST',
+    event({ k: SECRET, m: 'sendRichMessage', chat_id: '0', rich_message: JSON.stringify({ markdown: md }), extra: '1' }, form(body))
+  );
+
+  assert.equal(envelope.ok, true);
+  assert.equal(relay.calls[0].url, `https://api.telegram.org/bot${TOKEN}/sendRichMessage?extra=1`);
+  assert.equal(relay.calls[0].opts.payload, body);
+});
+
 test('multipart boundary survives the relay', () => {
   const relay = loadRelay({ props: baseProps() });
   const type = 'multipart/form-data; boundary=----X';
